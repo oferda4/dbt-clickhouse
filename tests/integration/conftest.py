@@ -1,5 +1,7 @@
+import json
 import os
 import random
+import subprocess
 import sys
 import time
 import timeit
@@ -10,6 +12,162 @@ from subprocess import PIPE, Popen
 import pytest
 import requests
 from clickhouse_connect import get_client
+
+
+# ---------------------------------------------------------------------------
+# dbt Fusion (dbt-core v2 / Rust) support
+#
+# When DBT_CH_TEST_FUSION_BINARY is set to the path of a fusion `dbt` binary
+# (e.g. dbt-core-v2/target/debug/dbt-sa-cli), `dbt.tests.util.run_dbt` is
+# replaced with a subprocess wrapper that shells out to that binary instead of
+# invoking the Python dbtRunner in-process. Everything else in the test
+# framework (project scaffolding, schema setup, `project.run_sql` assertions)
+# still runs through the Python adapter, so tests exercise the fusion engine
+# for dbt commands while keeping their Python-side assertions.
+#
+# The subprocess relies on two invariants of dbt's own `project` fixture
+# (dbt.tests.fixtures.project): the test chdirs into the generated project
+# root, and DBT_PROFILES_DIR points at the generated profiles.yml.
+#
+# Results are re-hydrated from target/run_results.json into FusionRunResult
+# objects (.status / .message / .unique_id, plus a lazy .node hydrated from
+# target/manifest.json into dbt's real Python node classes). get_manifest()
+# is patched to hydrate fusion's manifest.json the same way (fusion never
+# writes partial_parse.msgpack). Out of scope: dbt event callbacks and
+# Python-format log capture (run_dbt_and_capture returns the binary's
+# stdout+stderr instead).
+# ---------------------------------------------------------------------------
+
+FUSION_BINARY = os.environ.get('DBT_CH_TEST_FUSION_BINARY', '')
+
+
+class FusionArtifact:
+    """Duck-typed attribute wrapper over a dict from a fusion artifact."""
+
+    def __init__(self, data):
+        self._data = data
+        self.__dict__.update(data)
+
+
+class FusionManifest:
+    """Stand-in for dbt's Manifest, hydrated from fusion's manifest.json."""
+
+    def __init__(self, nodes, sources):
+        self.nodes = nodes
+        self.sources = sources
+
+
+class FusionRunResult(FusionArtifact):
+    """Duck-typed stand-in for dbt's RunResult, built from run_results.json."""
+
+    def __init__(self, data, project_root):
+        super().__init__(data)
+        self._project_root = project_root
+
+    @property
+    def node(self):
+        manifest = _fusion_get_manifest(self._project_root)
+        return manifest.nodes[self._data['unique_id']]
+
+    def __repr__(self):
+        return f"FusionRunResult({self._data.get('unique_id')}: {self._data.get('status')})"
+
+
+def _fusion_hydrate_node(data):
+    from dbt.contracts.graph.nodes import (
+        AnalysisNode,
+        GenericTestNode,
+        HookNode,
+        ModelNode,
+        SeedNode,
+        SingularTestNode,
+        SnapshotNode,
+    )
+
+    resource_type = data.get('resource_type')
+    node_class = {
+        'model': ModelNode,
+        'seed': SeedNode,
+        'snapshot': SnapshotNode,
+        'analysis': AnalysisNode,
+        'operation': HookNode,
+        'test': GenericTestNode if data.get('test_metadata') else SingularTestNode,
+    }.get(resource_type)
+    if node_class is not None:
+        try:
+            return node_class.from_dict(data)
+        except Exception as e:
+            sys.stderr.write(
+                f"fusion manifest: could not hydrate {data.get('unique_id')} "
+                f"into {node_class.__name__} ({e}); falling back to dict wrapper\n"
+            )
+    return FusionArtifact(data)
+
+
+def _fusion_get_manifest(project_root):
+    from dbt.contracts.graph.nodes import SourceDefinition
+
+    path = os.path.join(str(project_root), 'target', 'manifest.json')
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        manifest = json.load(f)
+    nodes = {uid: _fusion_hydrate_node(data) for uid, data in manifest.get('nodes', {}).items()}
+    sources = {}
+    for uid, data in manifest.get('sources', {}).items():
+        try:
+            sources[uid] = SourceDefinition.from_dict(data)
+        except Exception:
+            sources[uid] = FusionArtifact(data)
+    return FusionManifest(nodes, sources)
+
+
+def _fusion_invoke(args):
+    print(f"\n\nInvoking fusion dbt with {args}")
+    start = time.time()
+    project_root = os.getcwd()
+    proc = subprocess.run([FUSION_BINARY] + list(args), capture_output=True, text=True)
+    output = proc.stdout + proc.stderr
+    print(output)
+    results = None
+    run_results_path = Path(project_root) / 'target' / 'run_results.json'
+    if run_results_path.exists() and run_results_path.stat().st_mtime >= start:
+        with open(run_results_path) as f:
+            run_results = json.load(f)
+        results = [FusionRunResult(r, project_root) for r in run_results.get('results', [])]
+    return proc, output, results
+
+
+def _fusion_run_dbt(args=None, expect_pass=True, callbacks=None):
+    if args is None:
+        args = ["run"]
+    proc, output, results = _fusion_invoke(args)
+    if expect_pass is not None:
+        success = proc.returncode == 0
+        assert success == expect_pass, (
+            f"fusion dbt exit state did not match expected (rc={proc.returncode})\n{output}"
+        )
+    return results
+
+
+def _fusion_run_dbt_and_capture(args=None, expect_pass=True):
+    if args is None:
+        args = ["run"]
+    proc, output, results = _fusion_invoke(args)
+    if expect_pass is not None:
+        success = proc.returncode == 0
+        assert success == expect_pass, (
+            f"fusion dbt exit state did not match expected (rc={proc.returncode})\n{output}"
+        )
+    return results, output
+
+
+if FUSION_BINARY:
+    import dbt.tests.util as _dbt_tests_util
+
+    _dbt_tests_util.run_dbt = _fusion_run_dbt
+    _dbt_tests_util.run_dbt_and_capture = _fusion_run_dbt_and_capture
+    _dbt_tests_util.get_manifest = _fusion_get_manifest
 
 
 # Ensure that test users exist in environment
