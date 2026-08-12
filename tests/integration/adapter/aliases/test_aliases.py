@@ -14,6 +14,8 @@ from dbt.tests.adapter.aliases.test_aliases import (
 )
 from dbt.tests.util import relation_from_name, run_dbt
 
+from tests.integration.adapter.helpers import MigratedTestArgs, migrate_yml
+
 MODELS__DISTRIBUTED_FOO_ALIAS_SQL = """
 
 {{
@@ -48,19 +50,19 @@ select {{ string_literal(this.name) }} as tablename
 """
 
 
-class TestAliases(BaseAliases):
+class TestAliases(MigratedTestArgs, BaseAliases):
     pass
 
 
-class TestAliasErrors(BaseAliasErrors):
+class TestAliasErrors(MigratedTestArgs, BaseAliasErrors):
     pass
 
 
-class TestSameAliasDifferentSchemas(BaseSameAliasDifferentSchemas):
+class TestSameAliasDifferentSchemas(MigratedTestArgs, BaseSameAliasDifferentSchemas):
     pass
 
 
-class TestSameAliasDifferentDatabases(BaseSameAliasDifferentDatabases):
+class TestSameAliasDifferentDatabases(MigratedTestArgs, BaseSameAliasDifferentDatabases):
     pass
 
 
@@ -68,7 +70,7 @@ class TestDistributedAliases(BaseAliases):
     @pytest.fixture(scope="class")
     def models(self):
         return {
-            "schema.yml": MODELS__SCHEMA_YML,
+            "schema.yml": migrate_yml(MODELS__SCHEMA_YML),
             "foo_alias.sql": MODELS__DISTRIBUTED_FOO_ALIAS_SQL,
             "alias_in_project.sql": MODELS__ALIAS_IN_PROJECT_SQL,
             "alias_in_project_with_override.sql": MODELS__ALIAS_IN_PROJECT_WITH_OVERRIDE_SQL,

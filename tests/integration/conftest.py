@@ -15,49 +15,49 @@ from clickhouse_connect import get_client
 
 
 # ---------------------------------------------------------------------------
-# dbt Fusion (dbt-core v2 / Rust) support
+# dbt core v2 (Rust) support
 #
-# When DBT_CH_TEST_FUSION_BINARY is set to the path of a fusion `dbt` binary
+# When DBT_CH_TEST_CORE_V2_BINARY is set to the path of a dbt core v2 binary
 # (e.g. dbt-core-v2/target/debug/dbt-sa-cli), `dbt.tests.util.run_dbt` is
 # replaced with a subprocess wrapper that shells out to that binary instead of
 # invoking the Python dbtRunner in-process. Everything else in the test
 # framework (project scaffolding, schema setup, `project.run_sql` assertions)
-# still runs through the Python adapter, so tests exercise the fusion engine
-# for dbt commands while keeping their Python-side assertions.
+# still runs through the Python adapter, so tests exercise the dbt core v2
+# engine for dbt commands while keeping their Python-side assertions.
 #
 # The subprocess relies on two invariants of dbt's own `project` fixture
 # (dbt.tests.fixtures.project): the test chdirs into the generated project
 # root, and DBT_PROFILES_DIR points at the generated profiles.yml.
 #
-# Results are re-hydrated from target/run_results.json into FusionRunResult
+# Results are re-hydrated from target/run_results.json into DbtCoreV2RunResult
 # objects (.status / .message / .unique_id, plus a lazy .node hydrated from
 # target/manifest.json into dbt's real Python node classes). get_manifest()
-# is patched to hydrate fusion's manifest.json the same way (fusion never
+# is patched to hydrate dbt core v2's manifest.json the same way (v2 never
 # writes partial_parse.msgpack). Out of scope: dbt event callbacks and
 # Python-format log capture (run_dbt_and_capture returns the binary's
 # stdout+stderr instead).
 # ---------------------------------------------------------------------------
 
-FUSION_BINARY = os.environ.get('DBT_CH_TEST_FUSION_BINARY', '')
+DBT_CORE_V2_BINARY = os.environ.get('DBT_CH_TEST_CORE_V2_BINARY', '')
 
 
-class FusionArtifact:
-    """Duck-typed attribute wrapper over a dict from a fusion artifact."""
+class DbtCoreV2Artifact:
+    """Duck-typed attribute wrapper over a dict from a dbt core v2 artifact."""
 
     def __init__(self, data):
         self._data = data
         self.__dict__.update(data)
 
 
-class FusionManifest:
-    """Stand-in for dbt's Manifest, hydrated from fusion's manifest.json."""
+class DbtCoreV2Manifest:
+    """Stand-in for dbt's Manifest, hydrated from dbt core v2's manifest.json."""
 
     def __init__(self, nodes, sources):
         self.nodes = nodes
         self.sources = sources
 
 
-class FusionRunResult(FusionArtifact):
+class DbtCoreV2RunResult(DbtCoreV2Artifact):
     """Duck-typed stand-in for dbt's RunResult, built from run_results.json."""
 
     def __init__(self, data, project_root):
@@ -66,14 +66,23 @@ class FusionRunResult(FusionArtifact):
 
     @property
     def node(self):
-        manifest = _fusion_get_manifest(self._project_root)
+        manifest = _dbt_core_v2_get_manifest(self._project_root)
         return manifest.nodes[self._data['unique_id']]
 
     def __repr__(self):
-        return f"FusionRunResult({self._data.get('unique_id')}: {self._data.get('status')})"
+        return f"DbtCoreV2RunResult({self._data.get('unique_id')}: {self._data.get('status')})"
 
 
-def _fusion_hydrate_node(data):
+class DbtCoreV2RunResults(list):
+    """Python's run_dbt returns a RunExecutionResult that is both iterable and
+    exposes the same list under a `.results` attribute; mirror that shape."""
+
+    @property
+    def results(self):
+        return self
+
+
+def _dbt_core_v2_hydrate_node(data):
     from dbt.contracts.graph.nodes import (
         AnalysisNode,
         GenericTestNode,
@@ -98,13 +107,13 @@ def _fusion_hydrate_node(data):
             return node_class.from_dict(data)
         except Exception as e:
             sys.stderr.write(
-                f"fusion manifest: could not hydrate {data.get('unique_id')} "
+                f"dbt core v2 manifest: could not hydrate {data.get('unique_id')} "
                 f"into {node_class.__name__} ({e}); falling back to dict wrapper\n"
             )
-    return FusionArtifact(data)
+    return DbtCoreV2Artifact(data)
 
 
-def _fusion_get_manifest(project_root):
+def _dbt_core_v2_get_manifest(project_root):
     from dbt.contracts.graph.nodes import SourceDefinition
 
     path = os.path.join(str(project_root), 'target', 'manifest.json')
@@ -112,62 +121,91 @@ def _fusion_get_manifest(project_root):
         return None
     with open(path) as f:
         manifest = json.load(f)
-    nodes = {uid: _fusion_hydrate_node(data) for uid, data in manifest.get('nodes', {}).items()}
+    nodes = {uid: _dbt_core_v2_hydrate_node(data) for uid, data in manifest.get('nodes', {}).items()}
     sources = {}
     for uid, data in manifest.get('sources', {}).items():
         try:
             sources[uid] = SourceDefinition.from_dict(data)
         except Exception:
-            sources[uid] = FusionArtifact(data)
-    return FusionManifest(nodes, sources)
+            sources[uid] = DbtCoreV2Artifact(data)
+    return DbtCoreV2Manifest(nodes, sources)
 
 
-def _fusion_invoke(args):
-    print(f"\n\nInvoking fusion dbt with {args}")
+def _dbt_core_v2_load_catalog(project_root, start):
+    catalog_path = Path(project_root) / 'target' / 'catalog.json'
+    if not (catalog_path.exists() and catalog_path.stat().st_mtime >= start):
+        return None
+    with open(catalog_path) as f:
+        data = json.load(f)
+    try:
+        from dbt.artifacts.schemas.catalog import CatalogArtifact
+
+        return CatalogArtifact.from_dict(data)
+    except Exception as e:
+        sys.stderr.write(
+            f"dbt core v2 catalog: could not hydrate CatalogArtifact ({e}); "
+            f"falling back to dict wrapper\n"
+        )
+        return DbtCoreV2Artifact(data)
+
+
+def _dbt_core_v2_invoke(args):
+    # Python's dbtRunner tolerates non-string args (e.g. --limit 5); subprocess doesn't.
+    args = [str(a) for a in args]
+    # dbt core v2 dropped `docs generate` (dbt1705); `compile --write-catalog` produces the
+    # catalog.json that Python's docs generate returned as a CatalogArtifact.
+    is_docs_generate = args[:2] == ['docs', 'generate']
+    if is_docs_generate:
+        args = ['compile', '--write-catalog'] + args[2:]
+    print(f"\n\nInvoking dbt core v2 with {args}")
     start = time.time()
     project_root = os.getcwd()
-    proc = subprocess.run([FUSION_BINARY] + list(args), capture_output=True, text=True)
+    proc = subprocess.run([DBT_CORE_V2_BINARY] + args, capture_output=True, text=True)
     output = proc.stdout + proc.stderr
     print(output)
+    if is_docs_generate:
+        return proc, output, _dbt_core_v2_load_catalog(project_root, start)
     results = None
     run_results_path = Path(project_root) / 'target' / 'run_results.json'
     if run_results_path.exists() and run_results_path.stat().st_mtime >= start:
         with open(run_results_path) as f:
             run_results = json.load(f)
-        results = [FusionRunResult(r, project_root) for r in run_results.get('results', [])]
+        results = DbtCoreV2RunResults(
+            DbtCoreV2RunResult(r, project_root) for r in run_results.get('results', [])
+        )
     return proc, output, results
 
 
-def _fusion_run_dbt(args=None, expect_pass=True, callbacks=None):
+def _dbt_core_v2_run_dbt(args=None, expect_pass=True, callbacks=None):
     if args is None:
         args = ["run"]
-    proc, output, results = _fusion_invoke(args)
+    proc, output, results = _dbt_core_v2_invoke(args)
     if expect_pass is not None:
         success = proc.returncode == 0
         assert success == expect_pass, (
-            f"fusion dbt exit state did not match expected (rc={proc.returncode})\n{output}"
+            f"dbt core v2 exit state did not match expected (rc={proc.returncode})\n{output}"
         )
     return results
 
 
-def _fusion_run_dbt_and_capture(args=None, expect_pass=True):
+def _dbt_core_v2_run_dbt_and_capture(args=None, expect_pass=True):
     if args is None:
         args = ["run"]
-    proc, output, results = _fusion_invoke(args)
+    proc, output, results = _dbt_core_v2_invoke(args)
     if expect_pass is not None:
         success = proc.returncode == 0
         assert success == expect_pass, (
-            f"fusion dbt exit state did not match expected (rc={proc.returncode})\n{output}"
+            f"dbt core v2 exit state did not match expected (rc={proc.returncode})\n{output}"
         )
     return results, output
 
 
-if FUSION_BINARY:
+if DBT_CORE_V2_BINARY:
     import dbt.tests.util as _dbt_tests_util
 
-    _dbt_tests_util.run_dbt = _fusion_run_dbt
-    _dbt_tests_util.run_dbt_and_capture = _fusion_run_dbt_and_capture
-    _dbt_tests_util.get_manifest = _fusion_get_manifest
+    _dbt_tests_util.run_dbt = _dbt_core_v2_run_dbt
+    _dbt_tests_util.run_dbt_and_capture = _dbt_core_v2_run_dbt_and_capture
+    _dbt_tests_util.get_manifest = _dbt_core_v2_get_manifest
 
 
 # Ensure that test users exist in environment
