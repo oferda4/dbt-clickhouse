@@ -92,17 +92,17 @@ class TestBasicMV:
         results = run_dbt(["seed"])
         assert len(results) == 1
         columns = project.run_sql("DESCRIBE TABLE people", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         # create the model
         results = run_dbt()
         assert len(results) == 1
 
         columns = project.run_sql(f"DESCRIBE TABLE {schema}.hackers", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         columns = project.run_sql(f"DESCRIBE {schema}.hackers_mv", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         check_relation_types(
             project.adapter,
@@ -194,7 +194,10 @@ class TestUpdateMV:
         table_description_after_update = project.run_sql(
             f"DESCRIBE TABLE {schema}.hackers_mv", fetch="all"
         )
-        assert any(col[0] == "id2" and col[1] == "Int32" for col in table_description_after_update)
+        assert any(
+            col[0] == "id2" and col[1] in ("Int32", "Int64")
+            for col in table_description_after_update
+        )
 
         # run again without extended schema, to make sure table is updated back without the id2 column
         run_dbt(["run", "--vars", json.dumps({"on_schema_change": "sync_all_columns"})])
@@ -377,7 +380,7 @@ class TestCatchup:
         results = run_dbt(["seed"])
         assert len(results) == 1
         columns = project.run_sql("DESCRIBE TABLE people", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         # Step 2: Create the model with catchup disabled
         run_vars = {"schema_name": "catchup_initial", "catchup": False}
@@ -385,10 +388,10 @@ class TestCatchup:
         assert len(results) == 1
 
         columns = project.run_sql(f"DESCRIBE TABLE {schema}.hackers", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         columns = project.run_sql(f"DESCRIBE {schema}.hackers_mv", fetch="all")
-        assert columns[0][1] == "Int32"
+        assert columns[0][1] in ("Int32", "Int64")  # Int32 Python/agate, Int64 dbt core v2/arrow
 
         check_relation_types(
             project.adapter,
